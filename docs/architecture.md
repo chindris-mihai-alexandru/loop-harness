@@ -1,364 +1,368 @@
-# loop-harness — Architecture Plan
+# loop-harness — Architecture Plan v2
 
 **Date**: 2025-05-05  
 **POC**: Mihai Chindris  
-**TL;DR**: A workflow-memory-first orchestration harness for long-running AI coding tasks. Differentiates from proprietary/OSS harnesses by treating the *job* as the primary unit of state — not the conversation.
+**TL;DR**: A workflow-memory-first orchestration harness that wraps AdaL CLI to enable long-running, recoverable, multi-phase coding workflows. Works with OpenBrain (MCP memory server) as the persistence layer.
 
 ---
 
-## 1. Core Thesis
+## 1. Ecosystem Overview
 
-Proprietary harnesses (Claude Code, Codex CLI, Cursor) optimize for **single-turn tool calling**. They excel at short interactions but degrade on:
-- Multi-step tasks spanning 50–500 tool calls
-- Recovery after bad model moves
-- Tasks requiring organizational context/rules
-- Long-running workflows where earlier decisions constrain later ones
+```
+┌──────────────────────────────────────────────────────────────┐
+│                     Developer (You)                            │
+└──────────────────────┬───────────────────────────────────────┘
+                       │ invokes
+                       ▼
+┌──────────────────────────────────────────────────────────────┐
+│              loop-harness (Orchestration Layer)                │
+│                                                               │
+│  • Decomposes jobs into phases                                │
+│  • Manages checkpoints, rollback, recovery                    │
+│  • Tracks workflow state (goal, decisions, failures)           │
+│  • Stacked loops: Job → Phase → Turn                          │
+│  • Codifies failure rules (ratchet)                           │
+│                                                               │
+│  Does NOT contain an LLM — delegates to AdaL CLI              │
+└────────────────┬──────────────────────┬──────────────────────┘
+                 │ delegates turns      │ reads/writes memory
+                 ▼                      ▼
+┌────────────────────────────┐  ┌─────────────────────────────┐
+│        AdaL CLI             │  │     OpenBrain (MCP)          │
+│                             │  │                              │
+│  • The LLM brain            │  │  • Persistent memory store   │
+│  • Tool calling (file,bash) │  │  • Hybrid BM25 + vector      │
+│  • MCP server integration   │◄─│  • Cross-session recall      │
+│  • Skills & plugins          │  │  • Workflow journal storage  │
+│  • Multi-model support       │  │  • Decision/failure history  │
+│  • AGENTS.md context         │  │  • Local-first (LanceDB)    │
+└────────────────────────────┘  └─────────────────────────────┘
+```
 
-**loop-harness** inverts the priority: the harness is a **workflow executor with an LLM brain**, not a chat interface with tools bolted on.
+### Roles:
+
+| Component | Role | Analogy |
+|-----------|------|---------|
+| **loop-harness** | The **foreman** — plans the work, tracks progress, handles recovery | Project manager |
+| **AdaL CLI** | The **skilled worker** — does the actual coding/tool-calling | Engineer |
+| **OpenBrain** | The **institutional memory** — remembers everything across sessions | Team wiki/knowledge base |
+
+### Integration Model (CRITICAL):
+
+- **loop-harness** is EXTERNAL to AdaL CLI — it invokes AdaL, doesn't fork it
+- **OpenBrain** is an MCP server that AdaL CLI connects to natively (via `.mcp.json`)
+- Neither tool modifies AdaL CLI internals — they are additive enhancement layers
+- This means: upstream AdaL updates won't break our integration
+- We ride the AdaL CLI upgrade train for free
 
 ---
 
-## 2. Key Differentiators
+## 2. Why This Architecture
 
-| Dimension | Proprietary Harnesses | loop-harness |
-|-----------|----------------------|--------------|
-| Primary unit | Conversation/message | Workflow/job |
-| State | Chat history + compaction | Structured workflow state machine |
-| Memory | Token window + summary | Persistent workflow journal + decisions log |
-| Recovery | Retry or restart | Checkpoint + rollback + alternative strategy |
-| Human interaction | Approval prompts | Defined handoff points with context |
-| Orchestration | Single while-loop | Stacked loops (plan → execute → verify → report) |
-| Learning | Per-session | Cross-session ratchet (codified failure rules) |
+### Problem with current AdaL CLI (and all coding agents):
+- Great at single turns and short tasks
+- Degrades on 50-500 tool call workflows
+- No memory of what failed and why
+- No structured recovery when things go wrong
+- Compaction loses critical decision context
+- No cross-session learning
 
----
+### What loop-harness adds (the outer loops):
+- **Job decomposition** into phases with clear entry/exit criteria
+- **Workflow state tracking** that survives compaction (stored in OpenBrain)
+- **Checkpoint + rollback** when a strategy fails
+- **Recovery logic** that tries alternatives before giving up
+- **Ratchet rules** that prevent repeating mistakes
+- **Human handoff points** with structured context
 
-## 3. Architecture Overview
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    OUTER LOOP (Job)                       │
-│  ┌─────────────────────────────────────────────────┐    │
-│  │              MIDDLE LOOP (Phase)                  │    │
-│  │  ┌─────────────────────────────────────────┐    │    │
-│  │  │         INNER LOOP (Turn)                │    │    │
-│  │  │                                          │    │    │
-│  │  │  Context → LLM → Tool Call → Observe     │    │    │
-│  │  │         ↑________________________↓       │    │    │
-│  │  └─────────────────────────────────────────┘    │    │
-│  │                                                  │    │
-│  │  Phases: Plan → Execute → Verify → Report       │    │
-│  └─────────────────────────────────────────────────┘    │
-│                                                          │
-│  Job: decompose → assign phases → checkpoint → complete  │
-└─────────────────────────────────────────────────────────┘
-         │                    │                    │
-    ┌────▼────┐        ┌─────▼─────┐       ┌─────▼─────┐
-    │ Workflow │        │   Tool    │       │ Provider  │
-    │ Memory   │        │ Registry  │       │  Layer    │
-    └────┬────┘        └───────────┘       └───────────┘
-         │
-    ┌────▼────┐
-    │ Journal │  (append-only event log)
-    └─────────┘
-```
+### What OpenBrain adds (the memory moat):
+- **Persistent recall** across sessions (not just chat history)
+- **Hybrid search** (BM25 + vector) for finding relevant past decisions
+- **Workflow journal** — every action, decision, failure stored durably
+- **Context injection** — loop-harness queries OpenBrain before each phase
+- **Learning accumulation** — the system gets better over time
 
 ---
 
-## 4. Component Design
+## 3. How loop-harness Drives AdaL CLI
 
-### 4.1 Workflow Memory (the key differentiator)
+loop-harness doesn't contain its own LLM. It uses AdaL CLI as the execution engine.
 
-NOT chat history. Structured state that answers:
-- What is the goal?
-- What has been tried?
-- What worked / what failed and why?
-- What constraints/rules apply?
-- What decisions were made and their rationale?
-- What's the next safest action?
-- Where does a human need to weigh in?
+### Invocation Model:
 
 ```python
-@dataclass
-class WorkflowMemory:
-    goal: str                          # What we're trying to accomplish
-    constraints: list[str]             # Rules that must not be violated
-    decisions: list[Decision]          # Choices made + rationale
-    hypotheses: list[Hypothesis]       # Things we're testing
-    failures: list[Failure]            # What went wrong + why
-    artifacts: dict[str, str]          # Files created/modified
-    checkpoints: list[Checkpoint]      # Rollback points
-    handoff_queue: list[HandoffItem]   # Items needing human review
-    phase: WorkflowPhase              # Current execution phase
-    context_refs: list[str]           # Key files/resources for this job
+# Option A: CLI invocation (simplest, most decoupled)
+async def execute_turn(self, prompt: str, cwd: str) -> TurnResult:
+    """Invoke AdaL CLI for a single turn with a crafted prompt."""
+    result = await run_adal_cli(
+        prompt=prompt,
+        cwd=cwd,
+        agents_md=self.generate_phase_agents_md(),  # Dynamic AGENTS.md per phase
+        timeout=300,
+    )
+    return self.parse_turn_result(result)
+
+# Option B: Headless/API mode (if AdaL supports it)
+async def execute_turn(self, prompt: str, cwd: str) -> TurnResult:
+    """Use AdaL's headless mode for programmatic invocation."""
+    result = await adal_headless(
+        prompt=prompt,
+        cwd=cwd,
+        model="claude-sonnet-4",
+        max_turns=10,
+    )
+    return self.parse_turn_result(result)
 ```
 
-### 4.2 Journal (Event Sourcing)
+### Phase-specific AGENTS.md:
 
-Every action is recorded as an immutable event. This enables:
-- Full replay of any workflow
-- Post-hoc analysis of what went wrong
-- Cross-session learning (ratchet)
-- Audit trail for compliance
+loop-harness generates a **dynamic AGENTS.md** for each phase, injecting:
+- Current goal and constraints
+- What's been tried so far
+- What failed and why (from OpenBrain)
+- Specific instructions for this phase
+- Rules from the ratchet
 
-```python
-@dataclass
-class JournalEntry:
-    timestamp: datetime
-    event_type: EventType  # TOOL_CALL, DECISION, FAILURE, CHECKPOINT, HANDOFF, PHASE_CHANGE
-    phase: WorkflowPhase
-    data: dict[str, Any]
-    outcome: Outcome | None  # SUCCESS, FAILURE, PENDING
-    tokens_used: int
+This is how we steer AdaL without modifying its internals — we control its context.
+
+---
+
+## 4. Stacked Loop Architecture
+
 ```
-
-### 4.3 Stacked Loops
-
-**Inner Loop** (Turn-level): Classic tool-calling loop. LLM sees context, calls tools, observes results.
-- Responsible for: single coherent action sequences
-- Terminates on: tool result, error, or token budget
-
-**Middle Loop** (Phase-level): Manages workflow phases.
-- Phases: `PLAN → EXECUTE → VERIFY → REPORT`
-- Each phase has entry/exit criteria
-- Can loop back (VERIFY fails → re-EXECUTE with new strategy)
-- Responsible for: coherent multi-step progress toward a sub-goal
-
-**Outer Loop** (Job-level): Orchestrates the full workflow.
-- Decomposes the job into phases
-- Manages checkpoints and rollback
-- Triggers human handoffs
-- Applies cross-session learning rules
-- Responsible for: completing the job or failing gracefully
-
-### 4.4 Tool System
-
-Minimal, composable, filesystem-first:
-
-```python
-class Tool(Protocol):
-    name: str
-    description: str
-    
-    async def execute(self, params: dict, context: WorkflowContext) -> ToolResult: ...
-    async def validate(self, params: dict) -> ValidationResult: ...
-    async def rollback(self, execution_id: str) -> RollbackResult: ...  # NEW: tools can undo
-```
-
-Key design choices:
-- **Rollback support**: Tools can declare undo operations (file edits → revert, git operations → reset)
-- **Context-aware**: Tools receive workflow context, not just parameters
-- **Validation first**: Tools validate before executing (catch bad model moves early)
-- **Filesystem as state**: All intermediate work written to disk, not held in memory
-
-Built-in tools:
-- `file_read`, `file_edit`, `file_create` — with git-aware rollback
-- `bash` — sandboxed, output-limited, with timeout
-- `search` — codebase search (grep, glob, semantic)
-- `checkpoint` — explicit workflow checkpoint
-- `handoff` — request human input
-- `memory_update` — update workflow memory explicitly
-
-### 4.5 Provider Layer
-
-Thin adapter over LLM APIs. Key features:
-- Provider-agnostic tool schema translation
-- Token budget management per phase
-- Automatic model selection based on task complexity
-- Streaming support for long generations
-
-### 4.6 Recovery & Rollback
-
-When things go wrong (and they will):
-
-1. **Detection**: Verify phase catches inconsistencies, test failures, or constraint violations
-2. **Assessment**: Outer loop evaluates severity (minor fixable vs. strategy failure)
-3. **Rollback**: Restore to last checkpoint if needed
-4. **Re-plan**: Generate alternative strategy using failure context
-5. **Ratchet**: Codify the failure pattern as a rule for future runs
-
-```python
-class RecoveryStrategy(Enum):
-    RETRY_SAME = "retry"           # Transient error, try again
-    FIX_FORWARD = "fix_forward"    # Minor issue, patch and continue
-    ROLLBACK_REATTEMPT = "rollback" # Bad path, go back and try differently
-    ESCALATE = "escalate"          # Need human help
-    ABORT = "abort"                # Unrecoverable
-```
-
-### 4.7 Human Handoff Points
-
-Not just "approve Y/N" but structured handoff:
-
-```python
-@dataclass
-class HandoffItem:
-    reason: str                    # Why human input is needed
-    context: str                   # What the agent knows so far
-    options: list[str] | None      # Suggested choices (if any)
-    blocking: bool                 # Can workflow continue without this?
-    deadline: datetime | None      # When does this need resolution?
+OUTER LOOP (Job Level)
+│
+├── Decompose job into phases
+├── For each phase:
+│   │
+│   ├── MIDDLE LOOP (Phase Level)
+│   │   │
+│   │   ├── Build phase prompt (goal + context from OpenBrain)
+│   │   ├── Generate phase-specific AGENTS.md
+│   │   ├── For each turn:
+│   │   │   │
+│   │   │   ├── INNER LOOP (Turn Level — runs inside AdaL CLI)
+│   │   │   │   └── AdaL does: context → LLM → tool call → observe
+│   │   │   │
+│   │   │   ├── Parse AdaL output
+│   │   │   ├── Log to OpenBrain journal
+│   │   │   └── Check exit criteria
+│   │   │
+│   │   ├── Validate phase completion
+│   │   ├── If failed: assess → rollback? retry? escalate?
+│   │   └── Checkpoint state
+│   │
+│   └── Phase transition
+│
+├── Job complete → report
+└── Codify learnings (ratchet)
 ```
 
 ---
 
-## 5. Directory Structure
+## 5. OpenBrain Integration
+
+### Current OpenBrain capabilities (from existing repo):
+- MCP server via `agent-memory-mcp`
+- LanceDB with hybrid BM25 + vector search
+- Hardcopy JSON mirror
+- Local-first, no API keys needed
+
+### What we add for loop-harness support:
+
+```
+OpenBrain MCP Tools (exposed to AdaL via MCP):
+├── store_memory(content, tags, metadata)     # Existing
+├── search_memory(query, filters)             # Existing
+├── store_decision(decision, rationale, context)  # NEW
+├── store_failure(action, error, analysis)        # NEW
+├── get_workflow_state(job_id)                    # NEW
+├── update_workflow_state(job_id, state)          # NEW
+├── search_similar_failures(description)         # NEW
+├── get_ratchet_rules(context)                   # NEW
+```
+
+### Memory Schema for Workflows:
+
+```python
+# Stored in OpenBrain (queryable via MCP)
+WorkflowEntry:
+  job_id: str
+  phase: str
+  event_type: "decision" | "failure" | "checkpoint" | "tool_call" | "phase_change"
+  content: str           # Human-readable description
+  metadata: dict         # Structured data (files changed, errors, etc.)
+  embedding: vector      # For semantic search
+  timestamp: datetime
+  tags: list[str]        # For BM25 filtering
+```
+
+---
+
+## 6. Concrete Workflow Example
+
+### "Fix issue #123: API returns 500 on empty payload"
+
+```
+loop-harness receives: "Fix issue #123"
+
+1. OUTER LOOP starts job
+   └── Queries OpenBrain: "Any similar past failures for this API?"
+   └── Gets back: "Last time, issue was in validation middleware"
+
+2. PHASE: PLAN
+   └── Generates AGENTS.md with: goal, past context, constraints
+   └── Invokes AdaL: "Read issue #123, identify affected files, form hypothesis"
+   └── AdaL returns: hypothesis + affected files list
+   └── Logs to OpenBrain: decision("hypothesis: missing null check in validator")
+   └── Checkpoint: plan_complete
+
+3. PHASE: EXECUTE
+   └── Generates AGENTS.md: "Write failing test, implement minimal fix, run tests"
+   └── Invokes AdaL: crafted prompt with phase instructions
+   └── AdaL does the actual coding work (multiple turns)
+   └── Logs each turn result to OpenBrain
+   └── Checkpoint: fix_implemented
+
+4. PHASE: VERIFY
+   └── Invokes AdaL: "Run full test suite, check for regressions"
+   └── If tests fail:
+       └── Assess: is this a minor issue (fix forward) or wrong approach (rollback)?
+       └── Logs failure to OpenBrain
+       └── Either: retry with fix, or rollback to plan_complete and re-plan
+   └── Checkpoint: verified
+
+5. PHASE: REPORT
+   └── Invokes AdaL: "Generate PR description, summarize changes"
+   └── Human handoff: "PR ready for review"
+   └── Logs completion to OpenBrain
+   └── Ratchet: if anything went wrong, codify the rule
+```
+
+---
+
+## 7. Technology Decisions (Final)
+
+| Component | Choice | Rationale |
+|-----------|--------|-----------|
+| Language | Python 3.12+ | Matches AdaL ecosystem, rapid iteration |
+| Async | asyncio | Native, no framework lock-in |
+| AdaL invocation | CLI subprocess + headless mode | Maximum decoupling |
+| Memory storage | OpenBrain MCP server | Already built, local-first, hybrid search |
+| Workflow state | OpenBrain + local JSON checkpoint files | Durable + fast |
+| Serialization | Pydantic v2 | Validation, good DX, industry standard |
+| CLI | typer | Clean, typed, modern |
+| Testing | pytest + pytest-asyncio | Standard |
+| Packaging | uv + pyproject.toml | Fast, modern |
+
+### Decisions made:
+- **Pydantic v2 over msgspec**: Better ecosystem compatibility, more validation features
+- **typer over click**: Less boilerplate, type hints as the API
+- **OpenBrain over SQLite for memory**: Already exists, MCP-native, hybrid search included
+- **Subprocess over SDK for AdaL**: Maximum decoupling, survives upstream changes
+- **Single-threaded for MVP**: Add parallelism in v0.2 when patterns are proven
+
+---
+
+## 8. Directory Structure
 
 ```
 loop-harness/
 ├── docs/
 │   ├── architecture.md           # This document
-│   └── workflows/                # Example workflow definitions
+│   ├── workflows/                # Example workflow definitions
+│   └── handoffs/                 # Session handoff prompts
 ├── src/
 │   └── loop_harness/
 │       ├── __init__.py
-│       ├── cli.py                # CLI entry point
+│       ├── cli.py                # CLI entry point (typer)
 │       ├── core/
 │       │   ├── __init__.py
-│       │   ├── engine.py         # Main orchestration (outer + middle loops)
-│       │   ├── turn.py           # Inner loop (single turn execution)
+│       │   ├── engine.py         # Outer + middle loop orchestration
+│       │   ├── turn.py           # AdaL CLI invocation wrapper
 │       │   ├── state.py          # Workflow state machine
-│       │   └── memory.py         # WorkflowMemory implementation
+│       │   ├── memory.py         # OpenBrain MCP client
+│       │   └── phases.py         # Phase definitions + transitions
 │       ├── tools/
 │       │   ├── __init__.py
-│       │   ├── registry.py       # Tool registration and dispatch
-│       │   ├── base.py           # Tool protocol + base classes
-│       │   └── builtin/
-│       │       ├── __init__.py
-│       │       ├── file_ops.py
-│       │       ├── bash.py
-│       │       ├── search.py
-│       │       ├── checkpoint.py
-│       │       ├── handoff.py
-│       │       └── memory_ops.py
+│       │   ├── adal_driver.py    # AdaL CLI subprocess driver
+│       │   ├── agents_md.py      # Dynamic AGENTS.md generator
+│       │   └── checkpoint.py     # Checkpoint/rollback logic
 │       ├── workflows/
 │       │   ├── __init__.py
-│       │   ├── definition.py     # Workflow DSL / schema
-│       │   ├── phases.py         # Phase definitions + transitions
-│       │   └── templates/        # Pre-built workflow templates
+│       │   ├── base.py           # Workflow protocol
+│       │   └── templates/
 │       │       ├── bug_fix.py
 │       │       ├── feature.py
 │       │       └── refactor.py
-│       ├── providers/
+│       ├── ratchet/
 │       │   ├── __init__.py
-│       │   ├── base.py           # LLM provider protocol
-│       │   ├── anthropic.py
-│       │   └── openai.py
-│       ├── persistence/
-│       │   ├── __init__.py
-│       │   ├── store.py          # Workflow state persistence
-│       │   └── journal.py        # Append-only event journal
-│       └── ratchet/
+│       │   ├── rules.py          # Failure → rule codification
+│       │   └── loader.py         # Load rules from config
+│       └── config/
 │           ├── __init__.py
-│           ├── rules.py          # Failure → rule codification
-│           └── loader.py         # Load rules from AGENTS.md / config
+│           └── settings.py       # Global + per-project config
 ├── tests/
 │   ├── unit/
 │   └── integration/
 ├── examples/
-│   ├── bug_to_patch.py           # "Bug report → validated patch" workflow
-│   └── dep_upgrade.py            # "Upgrade dep across monorepo" workflow
+│   └── fix_bug.py               # End-to-end example
 ├── pyproject.toml
 ├── README.md
-└── AGENTS.md                     # Ratchet rules file
+└── AGENTS.md                     # Meta: rules for loop-harness itself
 ```
-
----
-
-## 6. Example Workflow: Bug Report → Validated Patch
-
-```
-JOB: "Fix issue #123: API returns 500 on empty payload"
-
-PHASE 1: PLAN
-  - Read issue description
-  - Identify likely affected files
-  - Form hypothesis about root cause
-  - Define success criteria (test that reproduces → test that passes)
-  → Checkpoint: plan_complete
-
-PHASE 2: EXECUTE  
-  - Write failing test that reproduces the bug
-  - Run test → confirm it fails (validates understanding)
-  - Implement fix (smallest change that passes)
-  - Run full test suite
-  → Checkpoint: fix_implemented
-
-PHASE 3: VERIFY
-  - All tests pass?
-  - Fix is minimal? (no unrelated changes)
-  - No regressions in related areas?
-  - Constraints satisfied? (code style, no secrets, etc.)
-  → If FAIL: rollback to fix_implemented, re-execute with alternative
-
-PHASE 4: REPORT
-  - Generate PR description
-  - Summarize what was done and why
-  - Note any risks or follow-up items
-  - Handoff to human for review
-```
-
----
-
-## 7. Technology Choices
-
-| Component | Choice | Rationale |
-|-----------|--------|-----------|
-| Language | Python 3.12+ | Ecosystem, async, typing, rapid iteration |
-| Async | asyncio | Native, no framework lock-in |
-| Persistence | SQLite + JSON files | Local-first, no external deps, portable |
-| Serialization | msgspec or pydantic | Fast, typed, validation built-in |
-| CLI | click or typer | Simple, well-tested |
-| LLM SDK | litellm | Provider-agnostic, handles routing |
-| Testing | pytest + pytest-asyncio | Standard |
-| Packaging | uv + pyproject.toml | Modern, fast |
-
----
-
-## 8. Design Principles
-
-1. **Job-first, not chat-first**: The workflow is the primary abstraction, not the conversation
-2. **Filesystem is truth**: All state lives on disk, memory is just a view
-3. **Fail forward with rollback**: Every action is undoable, every state is recoverable
-4. **Compound learning**: Every failure becomes a rule (ratchet never goes backward)
-5. **Human-in-the-loop by design**: Handoffs are first-class, not afterthoughts
-6. **Minimal inner loop**: Keep the tool-calling loop simple; complexity lives in outer loops
-7. **Observable everything**: Journal captures all events for replay and debugging
-8. **Opinionated workflows**: Ship with real workflow templates, not just primitives
 
 ---
 
 ## 9. MVP Scope (v0.1)
 
-For the first working version:
-
-- [ ] Core engine with 3-loop architecture (inner/middle/outer)
-- [ ] WorkflowMemory with basic state tracking
-- [ ] Journal with append-only event log
-- [ ] Tool system: file_ops, bash, search, checkpoint
-- [ ] Single provider: Anthropic Claude
-- [ ] Single workflow template: bug_fix
+### In scope:
+- [ ] Core engine: outer loop (job) + middle loop (phase)
+- [ ] AdaL CLI driver (subprocess invocation)
+- [ ] Dynamic AGENTS.md generation per phase
+- [ ] OpenBrain MCP client (store/query workflow memory)
+- [ ] Single workflow: `bug_fix` template
+- [ ] Checkpoint/rollback at phase boundaries
+- [ ] Basic recovery: retry + rollback + escalate
 - [ ] CLI: `loop run "Fix issue #123"` / `loop resume <job-id>`
-- [ ] Persistence: SQLite for state, JSON for journal
-- [ ] Basic recovery: retry + rollback to checkpoint
+- [ ] Journal logging to OpenBrain
 
-**Not in MVP**:
-- Multi-provider routing
-- Ratchet/learning system
-- Human handoff UI (CLI-only for now)
-- Workflow DSL (hardcoded templates)
-- Parallel execution
-- Remote/cloud execution
+### Not in MVP:
+- Parallel phase execution
+- Ratchet/learning system (v0.2)
+- Multiple workflow templates (v0.2)
+- AdaL headless mode (depends on upstream support)
+- Web UI
+- Remote execution
 
 ---
 
-## 10. Open Questions
+## 10. Integration with AdaL CLI — Non-Invasive Pattern
 
-1. **Workflow definition format**: YAML DSL? Python decorators? Dataclass-based?
-2. **Context window management**: How aggressively to compact vs. offload to memory?
-3. **Token budget allocation**: How to distribute budget across phases?
-4. **Checkpoint granularity**: Every tool call? Phase boundaries only? Configurable?
-5. **Cross-session learning**: File-based rules? SQLite? Both?
-6. **Concurrency model**: Single-threaded first, or design for parallelism from day 1?
+### How we enhance AdaL without touching its code:
+
+1. **MCP server (OpenBrain)**: AdaL connects to it natively via `.mcp.json`
+   - AdaL can query memory, store findings, recall past decisions
+   - Zero code changes to AdaL needed
+
+2. **AGENTS.md injection**: loop-harness writes a dynamic AGENTS.md before each invocation
+   - Controls AdaL's behavior per phase
+   - Injects constraints, past context, phase-specific instructions
+   - AdaL reads AGENTS.md natively — it's a core feature
+
+3. **CLI subprocess**: loop-harness calls `adal` as a subprocess
+   - Captures output, parses results
+   - Maximum decoupling from AdaL internals
+
+4. **Skills (future)**: Could publish a `loop-harness` skill to the AdaL marketplace
+   - Would let AdaL users invoke loop-harness workflows from within AdaL
+   - Skill reads: "When user says 'loop fix <issue>', invoke loop-harness"
+
+### What survives AdaL upgrades:
+- MCP is a stable protocol → OpenBrain keeps working
+- AGENTS.md is a documented feature → context injection keeps working
+- CLI interface is stable → subprocess invocation keeps working
+- Skills are versioned → marketplace integration keeps working
 
 ---
 
@@ -366,23 +370,24 @@ For the first working version:
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| Over-engineering the state machine | Delays MVP | Start with 4 fixed phases, make configurable later |
-| Journal grows too large | Performance | Rotation + archival, summary views |
-| Models don't follow phase boundaries | Broken workflows | Strong system prompts per phase + validation |
-| Recovery loops infinitely | Token waste | Max retry budget per phase + escalation |
-| Tool rollback is incomplete | Corrupted state | Git as ultimate rollback (all work on branch) |
+| AdaL CLI output format changes | Broken parsing | Version-pinned regex + fallback to raw output |
+| AdaL headless mode not available | Can't programmatically invoke cleanly | Use `--print` or pipe mode, or parse TUI output |
+| OpenBrain MCP server instability | Memory loss | Local JSON checkpoint as fallback, hardcopy enabled |
+| Workflow phases too rigid | Bad results on unusual tasks | Allow "freeform" phase that passes through to AdaL directly |
+| Token budget exceeded in one phase | Incomplete work | Phase budget limits + graceful handoff to next phase |
+| Recovery loops infinitely | Token/cost waste | Max 3 retries per phase, then escalate to human |
 
 ---
 
-## Next Steps
+## 12. Next Steps
 
 1. ✅ Create repo + push to GitHub
-2. 📋 **Review this architecture** ← YOU ARE HERE
-3. Set up project scaffolding (pyproject.toml, src layout, CI)
-4. Implement core engine (3-loop architecture)
-5. Implement WorkflowMemory + Journal
-6. Implement tool system (file, bash, search)
-7. Implement bug_fix workflow template
-8. Wire up Anthropic provider
-9. Build CLI
-10. Integration test with a real bug fix
+2. ✅ Architecture plan v2 (this document)
+3. **→ Scaffold project** (pyproject.toml, src layout, tests)
+4. Implement AdaL CLI driver (subprocess invocation + output parsing)
+5. Implement OpenBrain MCP client
+6. Implement core engine (outer + middle loops)
+7. Implement dynamic AGENTS.md generation
+8. Implement `bug_fix` workflow template
+9. Wire up CLI (`loop run` / `loop resume`)
+10. Integration test: fix a real bug end-to-end
